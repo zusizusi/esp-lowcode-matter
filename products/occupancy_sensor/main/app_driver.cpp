@@ -17,28 +17,27 @@
 #include <system.h>
 #include <button_driver.h>
 #include <light_driver.h>
-#include <occupancy_sensor_ld2420.h>
 
 #include "app_priv.h"
 
 static const char *TAG = "app_driver";
 
+static bool s_system_ready = false;
+
 #define BUTTON_GPIO_NUM ((gpio_num_t)9)
-#define INDICATOR_GPIO_NUM ((gpio_num_t)8)
+#define INDICATOR_GPIO_NUM ((gpio_num_t)7)
 
-/* Using HP UART PORT 1 */
-#define LD2420_UART_PORT_NUM    UART_NUM_1
-#define LD2420_RX_GPIO_NUM     (gpio_num_t)GPIO_NUM_2
-#define LD2420_TX_GPIO_NUM     (gpio_num_t)GPIO_NUM_3
-
-static occupancy_sensor_ld2420_handle_t handle;
+/* M5Stack Light Unit (Port.B)
+ * - Digital output: HIGH when bright (thresholded)
+ * Note: LP core system API supports digital IO; analog read is not used here.
+ */
+#define LIGHT_UNIT_DIGITAL_GPIO_NUM 2
 
 static void app_driver_trigger_factory_reset_button_callback(void *arg, void *data)
 {
     /* Update by sending event */
     low_code_event_t event = {
-        .event_type = LOW_CODE_EVENT_FACTORY_RESET
-    };
+        .event_type = LOW_CODE_EVENT_FACTORY_RESET};
 
     low_code_event_to_system(&event);
     printf("%s: Factory reset triggered\n", TAG);
@@ -46,16 +45,15 @@ static void app_driver_trigger_factory_reset_button_callback(void *arg, void *da
 
 void app_driver_report_occupancy_sensor_state(bool occupancy_state)
 {
+    uint8_t occupancy_bitmap = occupancy_state ? 1 : 0;
     low_code_feature_data_t feature = {
         .details = {
             .endpoint_id = 1,
-            .feature_id = LOW_CODE_FEATURE_ID_OCCUPANCY_SENSOR_VALUE
-        },
-        .value = {
-            .type = LOW_CODE_VALUE_TYPE_UNSIGNED_INTEGER,
-            .value_len = sizeof(uint8_t),
-            .value = (uint8_t*)&occupancy_state
-        },
+            .feature_id = LOW_CODE_FEATURE_ID_OCCUPANCY_SENSOR_VALUE},
+        .value = {/* Matter OccupancySensing::Occupancy is a bitmap (1 byte). */
+                  .type = LOW_CODE_VALUE_TYPE_UNSIGNED_INTEGER,
+                  .value_len = sizeof(uint8_t),
+                  .value = (uint8_t *)&occupancy_bitmap},
     };
 
     low_code_feature_update_to_system(&feature);
@@ -70,15 +68,29 @@ void app_driver_report_occupancy_sensor_state(bool occupancy_state)
  */
 void app_driver_read_and_report_feature(system_timer_handle_t timer_handle, void *user_data)
 {
-    occupancy_sensor_ld2420_normal_mode_data_t data;
+    (void)timer_handle;
+    (void)user_data;
 
-    if (occupancy_sensor_ld2420_read_normal_data(handle, &data)) {
-        printf("%s: LD2420 unable to fetch data\n", TAG);
-        return ;
+    static int last_reported = -1;
+
+    /* Avoid RPMsg sends during early boot; wait until system signals READY. */
+    if (!s_system_ready)
+    {
+        return;
     }
 
-    /* Reporting Occupancy State */
-    app_driver_report_occupancy_sensor_state(data.occupied);
+    int digital_value = system_digital_read(LIGHT_UNIT_DIGITAL_GPIO_NUM);
+    bool is_bright = (digital_value == 0);
+
+    /* Report only on change to avoid RPMsg buffer exhaustion. */
+    if (last_reported == (int)is_bright)
+    {
+        return;
+    }
+    last_reported = (int)is_bright;
+
+    /* Reporting brightness presence (reuses occupancy feature channel) */
+    app_driver_report_occupancy_sensor_state(is_bright);
 }
 
 int app_driver_init()
@@ -92,7 +104,8 @@ int app_driver_init()
         .active_level = 0,
     };
     button_handle_t btn_handle = button_driver_create(&btn_cfg);
-    if (!btn_handle) {
+    if (!btn_handle)
+    {
         printf("%s: Failed to create the button", TAG);
         return -1;
     }
@@ -114,40 +127,16 @@ int app_driver_init()
     };
     light_driver_init(&light_cfg);
 
-    /* Configure the LD2420 Occupancy Sensor */
-    occupancy_sensor_ld2420_cfg_t ld2420_cfg = {
-        .uart_num = LD2420_UART_PORT_NUM,
-        .tx_pin = LD2420_TX_GPIO_NUM,
-        .rx_pin = LD2420_RX_GPIO_NUM,
-    };
-    handle = occupancy_sensor_ld2420_init(&ld2420_cfg);
-    if (!handle) {
-        printf("%s: Failed to initialise the LD2420 occupancy sensor\n", TAG);
-        return -1;
-    }
-
-    /* Reading the firmware version to ensure the LD2420 sensor is functioning correctly */
-    char firmware_version[10];
-    int ret = occupancy_sensor_ld2420_get_firmware_version(handle, firmware_version, sizeof(firmware_version));
-    if (!ret) {
-        printf("%s: LD2420 firmware version: %s\n", TAG, firmware_version);
-    } else {
-        printf("%s: LD2420 failed to get the firmware version\n", TAG);
-        return -1;
-    }
-
-    /* Configure LD2420 to enter in normal mode */
-    if (occupancy_sensor_ld2420_enter_normal_mode(handle)) {
-        printf("%s: LD2420 failed to enter into normal mode\n", TAG);
-        return -1;
-    }
+    /* Configure the Light Unit digital output pin */
+    system_set_pin_mode(LIGHT_UNIT_DIGITAL_GPIO_NUM, INPUT);
 
     /*
      * Create a timer that will call `app_driver_read_and_report_feature`
      * periodically every 2 sec.
      */
-    system_timer_handle_t timer = system_timer_create(app_driver_read_and_report_feature, NULL, 2000, true);
-    if (!timer) {
+    system_timer_handle_t timer = system_timer_create(app_driver_read_and_report_feature, NULL, 500, true);
+    if (!timer)
+    {
         printf("%s: Failed to create timer\n", TAG);
         return -1;
     }
@@ -173,70 +162,71 @@ int app_driver_event_handler(low_code_event_t *event)
         .type = LIGHT_EFFECT_INVALID,
         .mode = LIGHT_WORK_MODE_COLOR, /* Since it is a single channel LED */
         .max_brightness = 100,
-        .min_brightness = 10
-    };
+        .min_brightness = 10};
 
     /* Handle the events from low_code_event_type_t */
-    switch (event->event_type) {
-        case LOW_CODE_EVENT_SETUP_MODE_START:
-            printf("%s: Setup mode started\n", TAG);
-            /* Start Indication */
-            effect_config.type = LIGHT_EFFECT_BLINK;
-            light_driver_effect_start(&effect_config, 2000, 120000);
-            break;
-        case LOW_CODE_EVENT_SETUP_MODE_END:
-            printf("%s: Setup mode ended\n", TAG);
-            /* Stop Indication */
-            light_driver_effect_stop();
-            break;
-        case LOW_CODE_EVENT_SETUP_DEVICE_CONNECTED:
-            printf("%s: Device connected during setup\n", TAG);
-            break;
-        case LOW_CODE_EVENT_SETUP_STARTED:
-            printf("%s: Setup process started\n", TAG);
-            break;
-        case LOW_CODE_EVENT_SETUP_SUCCESSFUL:
-            printf("%s: Setup process successful\n", TAG);
-            break;
-        case LOW_CODE_EVENT_SETUP_FAILED:
-            printf("%s: Setup process failed\n", TAG);
-            break;
-        case LOW_CODE_EVENT_NETWORK_CONNECTED:
-            printf("%s: Network connected\n", TAG);
-            break;
-        case LOW_CODE_EVENT_NETWORK_DISCONNECTED:
-            printf("%s: Network disconnected\n", TAG);
-            break;
-        case LOW_CODE_EVENT_OTA_STARTED:
-            printf("%s: OTA update started\n", TAG);
-            break;
-        case LOW_CODE_EVENT_OTA_STOPPED:
-            printf("%s: OTA update stopped\n", TAG);
-            break;
-        case LOW_CODE_EVENT_READY:
-            printf("%s: Device is ready\n", TAG);
-            break;
-        case LOW_CODE_EVENT_IDENTIFICATION_START:
-            printf("%s: Identification started\n", TAG);
-            break;
-        case LOW_CODE_EVENT_IDENTIFICATION_STOP:
-            printf("%s: Identification stopped\n", TAG);
-            break;
-        case LOW_CODE_EVENT_TEST_MODE_LOW_CODE:
-            printf("%s: Low code test mode is triggered for subtype: %d\n", TAG, (int)*((int*)(event->event_data)));
-            break;
-        case LOW_CODE_EVENT_TEST_MODE_COMMON:
-            printf("%s: common test mode triggered\n", TAG);
-            break;
-        case LOW_CODE_EVENT_TEST_MODE_BLE:
-            printf("%s: ble test mode triggered\n", TAG);
-            break;
-        case LOW_CODE_EVENT_TEST_MODE_SNIFFER:
-            printf("%s: sniffer test mode triggered\n", TAG);
-            break;
-        default:
-            printf("%s: Unhandled event type: %d\n", TAG, event->event_type);
-            break;
+    switch (event->event_type)
+    {
+    case LOW_CODE_EVENT_SETUP_MODE_START:
+        printf("%s: Setup mode started\n", TAG);
+        /* Start Indication */
+        effect_config.type = LIGHT_EFFECT_BLINK;
+        light_driver_effect_start(&effect_config, 2000, 120000);
+        break;
+    case LOW_CODE_EVENT_SETUP_MODE_END:
+        printf("%s: Setup mode ended\n", TAG);
+        /* Stop Indication */
+        light_driver_effect_stop();
+        break;
+    case LOW_CODE_EVENT_SETUP_DEVICE_CONNECTED:
+        printf("%s: Device connected during setup\n", TAG);
+        break;
+    case LOW_CODE_EVENT_SETUP_STARTED:
+        printf("%s: Setup process started\n", TAG);
+        break;
+    case LOW_CODE_EVENT_SETUP_SUCCESSFUL:
+        printf("%s: Setup process successful\n", TAG);
+        break;
+    case LOW_CODE_EVENT_SETUP_FAILED:
+        printf("%s: Setup process failed\n", TAG);
+        break;
+    case LOW_CODE_EVENT_NETWORK_CONNECTED:
+        printf("%s: Network connected\n", TAG);
+        break;
+    case LOW_CODE_EVENT_NETWORK_DISCONNECTED:
+        printf("%s: Network disconnected\n", TAG);
+        break;
+    case LOW_CODE_EVENT_OTA_STARTED:
+        printf("%s: OTA update started\n", TAG);
+        break;
+    case LOW_CODE_EVENT_OTA_STOPPED:
+        printf("%s: OTA update stopped\n", TAG);
+        break;
+    case LOW_CODE_EVENT_READY:
+        printf("%s: Device is ready\n", TAG);
+        s_system_ready = true;
+        break;
+    case LOW_CODE_EVENT_IDENTIFICATION_START:
+        printf("%s: Identification started\n", TAG);
+        break;
+    case LOW_CODE_EVENT_IDENTIFICATION_STOP:
+        printf("%s: Identification stopped\n", TAG);
+        break;
+    case LOW_CODE_EVENT_TEST_MODE_LOW_CODE:
+        printf("%s: Low code test mode is triggered for subtype: %d\n", TAG, (int)*((int *)(event->event_data)));
+        break;
+    case LOW_CODE_EVENT_TEST_MODE_COMMON:
+        printf("%s: common test mode triggered\n", TAG);
+        break;
+    case LOW_CODE_EVENT_TEST_MODE_BLE:
+        printf("%s: ble test mode triggered\n", TAG);
+        break;
+    case LOW_CODE_EVENT_TEST_MODE_SNIFFER:
+        printf("%s: sniffer test mode triggered\n", TAG);
+        break;
+    default:
+        printf("%s: Unhandled event type: %d\n", TAG, event->event_type);
+        break;
     }
 
     return 0;
